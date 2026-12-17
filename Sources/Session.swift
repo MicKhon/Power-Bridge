@@ -11,13 +11,14 @@ final class Session: ObservableObject {
     }
 
     enum TextCopyState: Equatable {
-        case idle, recognizing, recognized, noText, failed
+        case idle, recognizing, recognized, copied, noText, failed
 
         var message: String? {
             switch self {
             case .idle: nil
             case .recognizing: "Распознаём текст…"
             case .recognized: "Текст распознан"
+            case .copied: "Текст скопирован"
             case .noText: "На кадре не найден читаемый текст"
             case .failed: "Не удалось распознать текст"
             }
@@ -76,6 +77,8 @@ final class Session: ObservableObject {
     private var captureTask: Task<Void, Never>?
     private var receivingTask: Task<Void, Never>?
     private var textCopyTask: Task<Void, Never>?
+    private var textRecognition: (frameID: UUID, copyToClipboard: Bool)?
+    private var queuedTextFrame: DisplayFrame?
     private var cachedText: (frameID: UUID, text: String)?
     private var captureID: UUID?
     private var connectionID = UUID()
@@ -89,7 +92,7 @@ final class Session: ObservableObject {
     private var inboundImage: InboundImage?
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
-    var canCopyText: Bool { connected && !host && displayFrame != nil && textCopyState != .recognizing }
+    var canCopyText: Bool { active && connected && !host && displayFrame != nil && textCopyTask == nil }
 
     func start(host: Bool, code: UUID, windows: Bool = false, windowsInvitation: WindowsInvitation? = nil) {
         guard !active else { return }
@@ -144,10 +147,7 @@ final class Session: ObservableObject {
         connected = false
         displayFrame = nil
         clearIncomingScreen()
-        textCopyTask?.cancel()
-        textCopyTask = nil
-        cachedText = nil
-        textCopyState = .idle
+        resetTextRecognition()
         recognizedScreenText = ""
         draft = ""
         notice = ""
@@ -163,33 +163,69 @@ final class Session: ObservableObject {
         }
     }
 
-    func readTextFromScreen() {
-        guard canCopyText, let frame = displayFrame else { return }
+    func readTextFromScreen(copyToClipboard: Bool = false) {
+        guard active, connected, !host, let frame = displayFrame else { return }
+        if let request = textRecognition {
+            guard copyToClipboard else { return }
+            if request.frameID == frame.id {
+                textRecognition?.copyToClipboard = true
+                queuedTextFrame = nil
+            } else {
+                queuedTextFrame = frame
+            }
+            return
+        }
+        recognizeText(in: frame, copyToClipboard: copyToClipboard)
+    }
+
+    private func recognizeText(in frame: DisplayFrame, copyToClipboard: Bool) {
         if let cachedText, cachedText.frameID == frame.id {
-            showRecognizedText(cachedText.text)
+            showRecognizedText(cachedText.text, copyToClipboard: copyToClipboard)
             return
         }
         let (id, pixels) = (frame.id, frame.pixels)
+        textRecognition = (id, copyToClipboard)
         textCopyState = .recognizing
         textCopyTask = Task { [weak self] in
-            let recognized = await Task.detached(priority: .userInitiated) {
-                Result { try ScreenshotText.recognize(image: pixels) }
-            }.value
+            guard !Task.isCancelled else { return }
+            let recognized = await ScreenshotText.recognizeInBackground(image: pixels)
             guard let self, !Task.isCancelled else { return }
+            let shouldCopy = self.textRecognition?.copyToClipboard == true
             self.textCopyTask = nil
+            self.textRecognition = nil
+            if let queued = self.queuedTextFrame {
+                self.queuedTextFrame = nil
+                self.recognizeText(in: queued, copyToClipboard: true)
+                return
+            }
             switch recognized {
             case .success(let text):
                 self.cachedText = (id, text)
-                self.showRecognizedText(text)
+                self.showRecognizedText(text, copyToClipboard: shouldCopy)
             case .failure:
                 self.textCopyState = .failed
             }
         }
     }
 
-    private func showRecognizedText(_ text: String) {
+    private func showRecognizedText(_ text: String, copyToClipboard: Bool) {
         recognizedScreenText = text
-        textCopyState = text.isEmpty ? .noText : .recognized
+        if copyToClipboard, !text.isEmpty {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            textCopyState = pasteboard.setString(text, forType: .string) ? .copied : .recognized
+        } else {
+            textCopyState = text.isEmpty ? .noText : .recognized
+        }
+    }
+
+    private func resetTextRecognition() {
+        textCopyTask?.cancel()
+        textCopyTask = nil
+        textRecognition = nil
+        queuedTextFrame = nil
+        cachedText = nil
+        textCopyState = .idle
     }
 
     func send(_ text: String) -> Bool {
@@ -242,6 +278,7 @@ final class Session: ObservableObject {
 
     private func updateConnection(_ ready: Bool) {
         connected = ready
+        resetTextRecognition()
         connectionID = UUID()
         outboundImage = nil
         clearIncomingScreen()
@@ -351,6 +388,7 @@ final class Session: ObservableObject {
         case .screenStopped where !host:
             clearIncomingScreen()
             displayFrame = nil
+            resetTextRecognition()
         default: break
         }
     }

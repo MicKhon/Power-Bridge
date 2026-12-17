@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -10,23 +11,49 @@ internal sealed record BluetoothPeer(ulong Address, string Name)
     public override string ToString() => Name;
 }
 
+internal readonly record struct BluetoothInvitation(Guid Code, int Port, ulong? Address)
+{
+    public static bool TryParse(string text, out BluetoothInvitation invitation)
+    {
+        invitation = default;
+        var parts = text.Trim().Split('/', 4);
+        if (parts.Length > 3 || !Guid.TryParse(parts[0], out Guid code)) return false;
+        int port = 0;
+        if (parts.Length > 1 && (!int.TryParse(parts[^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out port)
+            || port is < 1 or > 30)) return false;
+        ulong? address = null;
+        if (parts.Length == 3)
+        {
+            if (parts[1].Length != 12 ||
+                !ulong.TryParse(parts[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong parsed) ||
+                parsed == 0) return false;
+            address = parsed;
+        }
+        invitation = new(code, port, address);
+        return true;
+    }
+}
+
 internal static class Bluetooth
 {
     private const AddressFamily Family = (AddressFamily)32;
     private const ProtocolType Rfcomm = (ProtocolType)3;
     private const SocketOptionName RequireAuthentication = unchecked((SocketOptionName)0x80000001);
 
-    public static async Task<Stream> Connect(BluetoothPeer device, Guid code, int port, CancellationToken token)
+    public static async Task<Stream> Connect(BluetoothPeer device, BluetoothInvitation invitation, CancellationToken token)
     {
-        if (port is > 0 and <= 30)
+        var service = new BluetoothEndpoint(device.Address, Wire.Service(invitation.Code), 0);
+        if (invitation.Port == 0) return await Open(service, token);
+        var direct = new BluetoothEndpoint(device.Address, Guid.Empty, invitation.Port);
+        bool windowsPeer = invitation.Address.HasValue;
+        using (var first = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            using var direct = CancellationTokenSource.CreateLinkedTokenSource(token);
-            direct.CancelAfter(TimeSpan.FromSeconds(6));
-            try { return await Open(new BluetoothEndpoint(device.Address, Guid.Empty, port), direct.Token); }
+            first.CancelAfter(TimeSpan.FromSeconds(6));
+            try { return await Open(windowsPeer ? service : direct, first.Token); }
             catch (SocketException) when (!token.IsCancellationRequested) { }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
         }
-        return await Open(new BluetoothEndpoint(device.Address, Wire.Service(code), 0), token);
+        return await Open(windowsPeer ? direct : service, token);
     }
 
     private static async Task<Stream> Open(BluetoothEndpoint endpoint, CancellationToken token)
@@ -72,6 +99,7 @@ internal static class Bluetooth
     {
         private Socket? socket;
         private BluetoothEndpoint? endpoint;
+        private BluetoothEndpoint? advertised;
 
         private Socket Open()
         {
@@ -79,16 +107,22 @@ internal static class Bluetooth
             try
             {
                 listener.SetSocketOption((SocketOptionLevel)Rfcomm, RequireAuthentication, 1);
-                listener.Bind(endpoint ?? new BluetoothEndpoint(0, Guid.Empty, -1)); // BT_PORT_ANY
+                var anyChannel = new BluetoothEndpoint(0, Guid.Empty, -1); // BT_PORT_ANY
+                try { listener.Bind(endpoint ?? anyChannel); }
+                catch (SocketException error) when (endpoint is not null &&
+                    error.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AddressNotAvailable)
+                { listener.Bind(anyChannel); }
                 if (listener.LocalEndPoint is not BluetoothEndpoint local || local.Address == 0 || local.Port is < 1 or > 30)
                     throw new IOException("Windows не вернула адрес и канал Bluetooth RFCOMM.");
                 listener.Listen(1);
                 endpoint = local;
+                if (Advertise(Wire.Service(code), local, ServiceOperation.Register)) advertised = local;
                 ready(FormatInvitation(code, local.Address, local.Port));
                 return listener;
             }
             catch
             {
+                ClearAdvertisement();
                 listener.Dispose();
                 throw;
             }
@@ -118,8 +152,16 @@ internal static class Bluetooth
 
         public void Dispose()
         {
+            ClearAdvertisement();
             socket?.Dispose();
             socket = null;
+        }
+
+        private void ClearAdvertisement()
+        {
+            if (advertised is not { } local) return;
+            Advertise(Wire.Service(code), local, ServiceOperation.Delete);
+            advertised = null;
         }
     }
 
@@ -136,6 +178,66 @@ internal static class Bluetooth
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(26), (uint)port);
         return bytes;
     }
+
+    private enum ServiceOperation { Register = 0, Delete = 2 }
+
+    private static bool Advertise(Guid service, BluetoothEndpoint endpoint, ServiceOperation operation)
+    {
+        // WSAQUERYSET refers to a GUID and a CSADDR_INFO for the bound Bluetooth socket.
+        var address = EncodeAddress(endpoint.Address, Guid.Empty, endpoint.Port);
+        const int guidOffset = 32, infoOffset = guidOffset + 16; // Keep native pointers aligned.
+        nint memory = Marshal.AllocHGlobal(infoOffset + Marshal.SizeOf<AddressInfo>());
+        try
+        {
+            Marshal.Copy(address, 0, memory, address.Length);
+            Marshal.StructureToPtr(service, memory + guidOffset, false);
+            var socketAddress = new NativeAddress { Pointer = memory, Length = address.Length };
+            var info = new AddressInfo
+            {
+                Local = socketAddress,
+                Remote = socketAddress,
+                SocketType = (int)SocketType.Stream,
+                Protocol = (int)Rfcomm
+            };
+            Marshal.StructureToPtr(info, memory + infoOffset, false);
+            var query = new ServiceQuery
+            {
+                Size = (uint)Marshal.SizeOf<ServiceQuery>(),
+                Name = "Power Bridge",
+                Service = memory + guidOffset,
+                Namespace = 16, // NS_BTH
+                AddressCount = 1,
+                Addresses = memory + infoOffset
+            };
+            return WSASetService(ref query, operation, 0) == 0;
+        }
+        finally { Marshal.FreeHGlobal(memory); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeAddress { public nint Pointer; public int Length; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AddressInfo { public NativeAddress Local, Remote; public int SocketType, Protocol; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ServiceQuery
+    {
+        public uint Size;
+        [MarshalAs(UnmanagedType.LPWStr)] public string Name;
+        public nint Service, Version, Comment;
+        public uint Namespace;
+        public nint Provider, Context;
+        public uint ProtocolCount;
+        public nint Protocols, Query;
+        public uint AddressCount;
+        public nint Addresses;
+        public uint OutputFlags;
+        public nint Blob;
+    }
+
+    [DllImport("ws2_32.dll", EntryPoint = "WSASetServiceW", ExactSpelling = true)]
+    private static extern int WSASetService(ref ServiceQuery query, ServiceOperation operation, uint flags);
 
     private sealed class BluetoothEndpoint(ulong address, Guid service, int port) : EndPoint
     {

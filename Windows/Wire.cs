@@ -110,7 +110,7 @@ internal sealed class PacketCipher(byte[] key) : IDisposable
     public void Dispose() => cipher.Dispose();
 }
 
-internal sealed class GuestConnection(Stream stream, Guid code) : IDisposable
+internal sealed class PeerConnection(Stream stream, Guid code, bool protocolHost) : IDisposable
 {
     private readonly SemaphoreSlim writes = new(1, 1);
     private readonly CancellationTokenSource closed = new();
@@ -120,18 +120,24 @@ internal sealed class GuestConnection(Stream stream, Guid code) : IDisposable
 
     public async Task Authenticate(CancellationToken token)
     {
+        byte[] nonce = RandomNumberGenerator.GetBytes(32);
+        var hello = new Packet(Kind.Hello, nonce);
+        if (protocolHost) await Wire.Write(stream, hello, token);
         var greeting = await Wire.Read(stream, token);
         if (greeting.Kind != Kind.Hello || greeting.Data.Length != 32)
-            throw new InvalidDataException("Mac не прислал приветствие.");
-        byte[] nonce = RandomNumberGenerator.GetBytes(32);
-        await Wire.Write(stream, new(Kind.Hello, nonce), token);
-        await Wire.Write(stream, new(Kind.Proof, Wire.Proof(code, false, greeting.Data, nonce)), token);
+            throw new InvalidDataException("Второй компьютер не прислал приветствие Power Bridge.");
+        if (!protocolHost) await Wire.Write(stream, hello, token);
+        byte[] hostNonce = protocolHost ? nonce : greeting.Data;
+        byte[] guestNonce = protocolHost ? greeting.Data : nonce;
+        var localProof = new Packet(Kind.Proof, Wire.Proof(code, protocolHost, hostNonce, guestNonce));
+        if (!protocolHost) await Wire.Write(stream, localProof, token);
         var proof = await Wire.Read(stream, token);
         if (proof.Kind != Kind.Proof ||
-            !CryptographicOperations.FixedTimeEquals(proof.Data, Wire.Proof(code, true, greeting.Data, nonce)))
+            !CryptographicOperations.FixedTimeEquals(proof.Data, Wire.Proof(code, !protocolHost, hostNonce, guestNonce)))
             throw new InvalidDataException("Код сеанса не совпадает.");
-        incoming = new(Wire.Key(code, true, greeting.Data, nonce));
-        outgoing = new(Wire.Key(code, false, greeting.Data, nonce));
+        if (protocolHost) await Wire.Write(stream, localProof, token);
+        incoming = new(Wire.Key(code, !protocolHost, hostNonce, guestNonce));
+        outgoing = new(Wire.Key(code, protocolHost, hostNonce, guestNonce));
     }
 
     public async Task<Packet> Read(CancellationToken token)
@@ -140,7 +146,7 @@ internal sealed class GuestConnection(Stream stream, Guid code) : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(13));
         try { return incoming!.Open(await Wire.Read(stream, timeout.Token)); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !Closed.IsCancellationRequested)
-        { throw new IOException("Mac не ответил вовремя."); }
+        { throw new IOException("Второй компьютер не ответил вовремя."); }
     }
 
     public async Task Send(Packet packet, CancellationToken token)

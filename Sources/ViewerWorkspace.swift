@@ -133,7 +133,9 @@ struct ViewerWorkspace: View {
     }
 
     @ViewBuilder private var textActions: some View {
-        Button("Распознать кадр") { session.readTextFromScreen() }.disabled(!session.canCopyText)
+        Button("Распознать кадр") { session.readTextFromScreen() }
+            .help("Клавиша = распознаёт текст текущего кадра и сразу копирует его")
+            .disabled(!session.canCopyText)
         Button("Скопировать") { copy(session.recognizedScreenText) }.disabled(session.recognizedScreenText.isEmpty)
     }
 

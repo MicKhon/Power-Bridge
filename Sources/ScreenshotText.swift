@@ -3,6 +3,8 @@ import Foundation
 import Vision
 
 enum ScreenshotText {
+    private static let recognitionQueue = DispatchQueue(label: "local.macbridge.screen-text", qos: .userInitiated)
+
     private static let preferredLanguages: [String] = {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
@@ -11,6 +13,15 @@ enum ScreenshotText {
             supported.first { $0 == language || $0.hasPrefix(language + "-") }
         }
     }()
+
+    static func recognizeInBackground(image: CGImage) async -> Result<String, Error> {
+        await withCheckedContinuation { continuation in
+            // Vision's synchronous request can wait for work on other queues.
+            recognitionQueue.async {
+                continuation.resume(returning: Result { try recognize(image: image) })
+            }
+        }
+    }
 
     static func recognize(image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()

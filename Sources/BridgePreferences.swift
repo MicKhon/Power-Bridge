@@ -262,7 +262,11 @@ final class MenuChat: NSObject, ObservableObject, NSWindowDelegate {
         case .functionKey:
             toggle()
         case .equals, .keypadEquals:
-            if !insertInActiveEditor("=") { toggle() }
+            if let session, session.active, !session.host {
+                session.readTextFromScreen(copyToClipboard: true)
+            } else if !insertInActiveEditor("=") {
+                toggle()
+            }
         case .minus, .keypadMinus:
             guard !insertInActiveEditor("-"),
                   let session, session.active, let text = session.messages.last?.text else { return }
@@ -330,8 +334,8 @@ struct BridgeSettings: View {
     var body: some View {
         TabView {
             Form {
-                Toggle("Действия чата на клавишах = и −", isOn: $preferences.symbolShortcutsEnabled)
-                Text("= открывает и скрывает чат. − копирует последнее сообщение. Клавиши действуют во всей системе, пока Power Bridge запущен.")
+                Toggle("Горячие клавиши = и −", isOn: $preferences.symbolShortcutsEnabled)
+                Text("У зрителя = распознаёт и копирует текст с экрана, у ведущего открывает и скрывает чат. − копирует последнее сообщение. Клавиши работают и в фоне.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Горячая клавиша с ⌥⇧", isOn: $preferences.hotkeyEnabled)
                 Picker("Комбинация", selection: $preferences.hotkey) {

@@ -5,10 +5,12 @@ using System.Threading.Channels;
 
 namespace MacBridge;
 
-internal sealed class ClientSession(Guid code, ChatStore chat, Func<CancellationToken, Task<Stream>> connect, bool incoming = false)
+internal sealed class ClientSession(Guid code, ChatStore chat, Func<CancellationToken, Task<Stream>> connect,
+    bool incoming = false, bool? showLocalScreen = null)
 {
-    public ClientSession(BluetoothPeer device, Guid code, int port, ChatStore chat)
-        : this(code, chat, token => Bluetooth.Connect(device, code, port, token)) { }
+    public ClientSession(BluetoothPeer device, BluetoothInvitation invitation, ChatStore chat, bool showLocalScreen)
+        : this(invitation.Code, chat, token => Bluetooth.Connect(device, invitation, token),
+            showLocalScreen: invitation.Address.HasValue ? showLocalScreen : null) { }
 
     private CaptureTarget? capture;
     private volatile bool canShare;
@@ -49,16 +51,25 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
         {
             try
             {
-                Status?.Invoke(incoming ? "Ожидание Mac · Bluetooth RFCOMM" : "Подключение по Bluetooth RFCOMM…", false);
+                Status?.Invoke(incoming ? "Ожидание второго компьютера · Bluetooth RFCOMM" : "Подключение по Bluetooth RFCOMM…", false);
                 using var connecting = CancellationTokenSource.CreateLinkedTokenSource(token);
                 if (!incoming) connecting.CancelAfter(TimeSpan.FromSeconds(18));
-                using var connection = new GuestConnection(await connect(incoming ? token : connecting.Token), code);
+                using var connection = new PeerConnection(await connect(incoming ? token : connecting.Token), code,
+                    protocolHost: showLocalScreen.HasValue);
                 if (incoming) connecting.CancelAfter(TimeSpan.FromSeconds(8));
                 await connection.Authenticate(connecting.Token);
-                var role = await connection.Read(connecting.Token);
-                if (role.Kind != Kind.ScreenRole || role.Data.Length != 1 || role.Data[0] > 1)
-                    throw new InvalidDataException("На Mac выберите режим Windows 11 в Power Bridge.");
-                canShare = role.Data[0] == 0;
+                if (showLocalScreen is bool show)
+                {
+                    await connection.Send(new(Kind.ScreenRole, [show ? (byte)1 : (byte)0]), connecting.Token);
+                    canShare = show;
+                }
+                else
+                {
+                    var role = await connection.Read(connecting.Token);
+                    if (role.Kind != Kind.ScreenRole || role.Data.Length != 1 || role.Data[0] > 1)
+                        throw new InvalidDataException("Второй компьютер не выбрал направление показа.");
+                    canShare = role.Data[0] == 0;
+                }
                 if (!canShare) Volatile.Write(ref capture, null);
                 Role?.Invoke(canShare);
                 Frame?.Invoke(null);
@@ -72,7 +83,8 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
                 });
                 using var live = CancellationTokenSource.CreateLinkedTokenSource(token, connection.Closed);
                 Task[] jobs = [Read(connection, acks.Writer, live.Token), SendChat(connection, live.Token),
-                    SendScreen(connection, acks.Reader, live.Token), SendCaptions(connection, live.Token)];
+                    SendScreen(connection, acks.Reader, live.Token), SendCaptions(connection, live.Token),
+                    KeepAlive(connection, live.Token)];
                 Task finished = await Task.WhenAny(jobs);
                 live.Cancel();
                 try { await finished; }
@@ -104,7 +116,14 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
         }
     }
 
-    private async Task Read(GuestConnection link, ChannelWriter<Packet> acks, CancellationToken token)
+    private static async Task KeepAlive(PeerConnection link, CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
+        while (await timer.WaitForNextTickAsync(token))
+            await link.Send(new(Kind.Ping, []), token);
+    }
+
+    private async Task Read(PeerConnection link, ChannelWriter<Packet> acks, CancellationToken token)
     {
         (Guid Id, Bitmap Bitmap)? last = null;
         MemoryStream? building = null;
@@ -193,13 +212,13 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
         }
     }
 
-    private async Task SendCaptions(GuestConnection link, CancellationToken token)
+    private async Task SendCaptions(PeerConnection link, CancellationToken token)
     {
         await foreach (var caption in captions.Reader.ReadAllAsync(token))
             await link.SendCaption(caption, token);
     }
 
-    private async Task SendChat(GuestConnection link, CancellationToken token)
+    private async Task SendChat(PeerConnection link, CancellationToken token)
     {
         Guid sent = Guid.Empty;
         long at = 0;
@@ -216,7 +235,7 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
         }
     }
 
-    private async Task SendScreen(GuestConnection link, ChannelReader<Packet> acks, CancellationToken token)
+    private async Task SendScreen(PeerConnection link, ChannelReader<Packet> acks, CancellationToken token)
     {
         (Guid Id, Raster Raster)? previous = null;
         CaptureTarget? prior = null;
@@ -267,7 +286,7 @@ internal sealed class ClientSession(Guid code, ChatStore chat, Func<Cancellation
         }
     }
 
-    private async Task<bool> Transmit(GuestConnection link, ChannelReader<Packet> acks, CaptureTarget source,
+    private async Task<bool> Transmit(PeerConnection link, ChannelReader<Packet> acks, CaptureTarget source,
         Guid id, byte[] bytes, CancellationToken token)
     {
         const int chunk = 3072, window = 6;

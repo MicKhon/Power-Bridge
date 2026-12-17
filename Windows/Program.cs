@@ -24,14 +24,15 @@ internal sealed partial class MainWindow : Form
 {
     private readonly CloudSettings cloud = new();
     private readonly ComboBox computers = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 270 };
-    private readonly TextBox code = new() { Width = 290, PlaceholderText = "Код сеанса с Mac" };
+    private readonly TextBox code = new() { Width = 310, PlaceholderText = "Код сеанса с Mac или Windows" };
+    private readonly ComboBox direction = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 235, Visible = false };
     private readonly Button connect = new() { Text = "Подключиться", AutoSize = true };
-    private readonly Button invite = new() { Text = "Создать код для Mac", AutoSize = true };
+    private readonly Button invite = new() { Text = "Создать код", AutoSize = true };
     private readonly Button copyCode = new() { Text = "Скопировать код", AutoSize = true, Visible = false, Enabled = false };
     private readonly Button refresh = new() { Text = "Обновить", AutoSize = true };
     private readonly Button share = new() { Text = "Показать экран", AutoSize = true, Enabled = false };
     private readonly Button ocr = new() { Text = "Распознать кадр", AutoSize = true, Enabled = false };
-    private readonly Label status = new() { Text = "Выберите сопряжённый Mac", AutoSize = true };
+    private readonly Label status = new() { Text = "Выберите сопряжённый компьютер или создайте код", AutoSize = true };
     private readonly Label frameStatus = new() { AutoSize = true };
     private readonly PictureBox screen = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.FromArgb(24, 25, 28) };
     private readonly FlowLayoutPanel actions = new() { Dock = DockStyle.Fill, AutoSize = true };
@@ -108,10 +109,13 @@ internal sealed partial class MainWindow : Form
         }
         computers.AccessibleName = "Сопряжённый компьютер";
         code.AccessibleName = "Код сеанса";
+        direction.AccessibleName = "Направление показа";
+        direction.Items.AddRange(["Смотреть экран второго ПК", "Показывать свой экран"]);
+        direction.SelectedIndex = 0;
         var settings = new Button { Text = "Настройки Bluetooth", AutoSize = true };
         settings.Click += (_, _) => Process.Start(new ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true });
         deviceRow.Controls.AddRange([computers, refresh, settings]);
-        invitationRow.Controls.AddRange([code, connect, invite, copyCode]);
+        invitationRow.Controls.AddRange([code, direction, connect, invite, copyCode]);
         pairing.Controls.Add(deviceRow, 0, 0);
         pairing.Controls.Add(invitationRow, 0, 1);
         status.Margin = new Padding(4, 1, 4, 4);
@@ -138,7 +142,8 @@ internal sealed partial class MainWindow : Form
         chat.Submit += SubmitChat;
         refresh.Click += async (_, _) => await RefreshComputers();
         connect.Click += async (_, _) => await ToggleConnection();
-        invite.Click += async (_, _) => await InviteMac();
+        invite.Click += async (_, _) => await CreateInvitation();
+        code.TextChanged += (_, _) => RefreshInvitationControls();
         copyCode.Click += (_, _) =>
         {
             try { Clipboard.SetText(code.Text); }
@@ -166,12 +171,25 @@ internal sealed partial class MainWindow : Form
             {
                 var existing = devices.FirstOrDefault(device => device.Address == selected);
                 computers.SelectedItem = existing ?? devices[0];
-                status.Text = "Введите код сеанса с Mac";
+                status.Text = "Введите код сеанса или создайте приглашение";
             }
-            else status.Text = "Сначала выполните сопряжение с Mac в настройках Bluetooth";
+            else status.Text = "Сначала выполните сопряжение в настройках Bluetooth";
+            RefreshInvitationControls();
         }
         catch (Exception error) { if (session is null && !IsDisposed) status.Text = error.Message; }
         finally { if (session is null && !IsDisposed) refresh.Enabled = true; }
+    }
+
+    private void RefreshInvitationControls()
+    {
+        if (session is null && BluetoothInvitation.TryParse(code.Text, out var invitation) &&
+            invitation.Address is ulong address)
+        {
+            direction.Visible = true;
+            var peer = computers.Items.OfType<BluetoothPeer>().FirstOrDefault(device => device.Address == address);
+            if (peer is not null) computers.SelectedItem = peer;
+        }
+        else direction.Visible = false;
     }
 
     private async Task ToggleConnection()
@@ -182,22 +200,26 @@ internal sealed partial class MainWindow : Form
             connect.Enabled = false;
             return;
         }
-        var invitationParts = code.Text.Trim().Split('/');
-        int port = 0;
-        if (computers.SelectedItem is not BluetoothPeer device || !Guid.TryParse(invitationParts[0], out Guid invitation)
-            || invitationParts.Length > 2
-            || (invitationParts.Length == 2 && (!int.TryParse(invitationParts[1], out port) || port is < 1 or > 30)))
+        if (!BluetoothInvitation.TryParse(code.Text, out var invitation))
         {
-            status.Text = "Выберите сопряжённый Mac и введите полный код сеанса";
+            status.Text = "Введите полный код сеанса";
+            return;
+        }
+        var device = invitation.Address is ulong address
+            ? computers.Items.OfType<BluetoothPeer>().FirstOrDefault(peer => peer.Address == address)
+            : computers.SelectedItem as BluetoothPeer;
+        if (device is null)
+        {
+            status.Text = "Сопрягите компьютеры в настройках Bluetooth и обновите список";
             return;
         }
         ClientSession current;
-        try { current = new ClientSession(device, invitation, port, new ChatStore(invitation)); }
+        try { current = new ClientSession(device, invitation, new ChatStore(invitation.Code), direction.SelectedIndex == 1); }
         catch (Exception error) { status.Text = error.Message; return; }
         await RunSession(current, incoming: false);
     }
 
-    private async Task InviteMac()
+    private async Task CreateInvitation()
     {
         if (session is not null) return;
         var invitation = Guid.NewGuid();
@@ -223,6 +245,7 @@ internal sealed partial class MainWindow : Form
         string previousCode = code.Text;
         connection = lifetime;
         session = current;
+        direction.Visible = false;
         connect.Text = "Завершить сеанс";
         computers.Enabled = refresh.Enabled = invite.Enabled = false;
         code.Enabled = incoming;
@@ -292,8 +315,9 @@ internal sealed partial class MainWindow : Form
                 connect.Text = "Подключиться";
                 connect.Enabled = computers.Enabled = refresh.Enabled = code.Enabled = invite.Enabled = true;
                 code.ReadOnly = false;
-                code.PlaceholderText = "Код сеанса с Mac";
+                code.PlaceholderText = "Код сеанса с Mac или Windows";
                 code.Text = previousCode;
+                RefreshInvitationControls();
                 copyCode.Visible = copyCode.Enabled = false;
                 transcript.Clear();
                 chat.CanSend(false);

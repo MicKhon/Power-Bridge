@@ -16,6 +16,7 @@ internal static class SessionTests
         await TestChatAndIncomingFrames(args, incoming: true);
         await TestCaptions(args, sends: false);
         await TestCaptions(args, sends: true);
+        await WindowsPairTests.Run(args[1]);
         await CloudTests.Run();
         WorkspaceTests.Run(args[1]);
         Console.WriteLine("OK: invitations, rejected proof, screen packets, reconnect, chat, captions, cloud requests and saved workspace layouts");

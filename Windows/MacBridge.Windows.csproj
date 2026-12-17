@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MacBridge</AssemblyName>
-    <Version>0.10.1</Version>
+    <Version>0.10.5</Version>
     <DebugType>none</DebugType>
     <Product>Power Bridge</Product>
   </PropertyGroup>
