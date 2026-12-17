@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ru</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>ru</string>
+	</array>
+	<key>CFBundleDisplayName</key>
+	<string>Power Bridge</string>
+	<key>CFBundleExecutable</key>
+	<string>MacBridge</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.macbridge.app</string>
+	<key>CFBundleName</key>
+	<string>Power Bridge</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.10.1</string>
+	<key>CFBundleVersion</key>
+	<string>12</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Power Bridge использует Bluetooth для подключения к другому компьютеру, передачи экрана и сообщений.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Power Bridge захватывает выбранное окно или экран, когда вы включаете демонстрацию.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Power Bridge использует микрофон в режиме расшифровки речи, который вы включаете вручную.</string>
+</dict>
+</plist>

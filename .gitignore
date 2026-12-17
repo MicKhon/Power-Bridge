@@ -1,0 +1,15 @@
+.DS_Store
+/Все с мака/
+/dist/
+/Windows/packages/
+**/bin/
+**/obj/
+*.pdb
+*.user
+*.log
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key
